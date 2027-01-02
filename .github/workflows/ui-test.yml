@@ -1,0 +1,107 @@
+name: ui-test
+
+# UI feature tests on a booted emulator: launch, first-run prompts, the storage
+# grant, a deep link, back navigation, settings, the downloader and a crash
+# check.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Package name (blank = read from dmr.apk)"
+        required: false
+      api_level:
+        description: "Emulator API level"
+        type: choice
+        options: ["29", "30", "31", "33"]
+        default: "30"
+      saf_folder:
+        description: "Download subfolder the app asks for"
+        default: "1DMP"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui:
+    name: UI features (API ${{ inputs.api_level || '30' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PKG: ${{ inputs.package }}
+      SAF_FOLDER: ${{ inputs.saf_folder || '1DMP' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+
+      - name: Check input APK
+        run: |
+          test -f dmr.apk || { echo "::error::dmr.apk missing (LFS pointer not pulled?)"; exit 1; }
+          ls -lh dmr.apk
+
+      # The suite tests whatever APK is committed, so the artifact is pinned before
+      # anything is installed: a changed digest or signer stops the run here.
+      - name: Check APK policy
+        run: |
+          python3 .github/scripts/apk-guard.py
+          cat out/apk-guard.md >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Test the harness
+        run: bash .github/scripts/ui-test.test.sh
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip aapt
+          # The UI suite only needs the decoded manifest, so apktool runs with -s.
+          curl -fsSL -o /tmp/apktool.jar "https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar"
+          java -jar /tmp/apktool.jar --version
+          aapt version
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | \
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Run UI tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.api_level || 30 }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          script: bash .github/scripts/ui-test.sh
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f out/ui/report.md ]; then
+            cat out/ui/report.md >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload artefacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-test-${{ github.run_number }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            out/ui/
+            out/apk-guard.md

@@ -1,0 +1,16 @@
+{
+  "note": "Pin the APK the UI suite is allowed to test. A digest or signer change means the artifact moved without review, so the guard fails and the run stops before the emulator boots. Update this file in the same commit as a new dmr.apk.",
+  "sha256": "26e27896a86a763268c144d433caea9d43c9bbfe9cd461e4790164a9920e2f0f",
+  "signer_sha256": "01:8E:1F:EA:3B:06:E0:27:55:14:5B:F3:A4:2B:FA:F7:78:6A:B4:BC:0A:CE:21:EB:73:7F:D1:08:F4:78:74:0A",
+  "allow_debug_signer": true,
+  "allow_debug_signer_reason": "dmr.apk is currently re-signed with an Android Debug key (CN=Android Debug, generated 2027-01-02 when the local patches were applied). Accepted as a warning so the UI suite can run; set this to false once the APK is signed with a private release key.",
+  "native_libs": {
+    "mode": "warn",
+    "note": "The APK has no lib/ directory, so every native feature throws UnsatisfiedLinkError at startup and is only visible in logcat. Listed here so the gap is reported on every run instead of being read as a pass. Set mode to fail to make CI red until the libraries are restored.",
+    "expected": {
+      "libjlibtorrent*.so": "torrent engine; jlibtorrent logs 'FAILED to load native library' at startup",
+      "libffmpegkit*.so": "ffmpeg-kit; AbiDetect.isNativeLTSBuild throws UnsatisfiedLinkError from BrowserApp.init",
+      "libarchSupport*.so": "arch detection; dlopen fails with 'library not found' at startup"
+    }
+  }
+}

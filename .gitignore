@@ -1,0 +1,14 @@
+# Gradle / Android build output
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+__pycache__/
+*.pyc
+
+# Harness output: dumps, screenshots, decoded manifest, dynamic pass logs
+out/
