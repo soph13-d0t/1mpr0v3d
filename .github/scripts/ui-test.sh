@@ -48,6 +48,7 @@ BLOCKED=0
 SAF_GRANTED=0
 SAF_GRANTED_FOLDER=""
 SAF_WRONG_FOLDER=""
+SAF_ROW_TECHNIQUE=tap
 FINALIZED=0
 TEST_STARTED=0
 RESULT_NAMES=()
@@ -177,11 +178,35 @@ find_control() {
 }
 
 tap_at() {
-  local point="$1"
+  local point="$1" out
   echo "  tap $point"
   # a point is "x y" and has to reach adb as two argv entries
   # shellcheck disable=SC2086
-  adb shell input tap $point >/dev/null 2>&1 || true
+  out=$(adb shell input tap $point 2>&1 | tr -d '\r' || true)
+  # injection can fail without a non-zero exit, and a silent no-op looks exactly
+  # like a tap the app ignored
+  [ -n "$out" ] && echo "    input: $out"
+}
+
+# `input tap` is a zero-length press, which some DocumentsUI builds ignore on list
+# items (run 53283589347 tapped the 1DMP card 8 times at a point the screenshot
+# confirms is on the card and stayed on Download). A held press injects a real
+# down/move/up sequence instead.
+press_at() {
+  local point="$1" out
+  echo "  hold $point"
+  # shellcheck disable=SC2086
+  out=$(adb shell input swipe $point $point 150 2>&1 | tr -d '\r' || true)
+  [ -n "$out" ] && echo "    input: $out"
+}
+
+# The D-pad needs no coordinates: it moves the picker's own focus onto the first item
+# and opens it. Used when neither press moves the picker.
+press_dpad() {
+  adb shell input keyevent 20 >/dev/null 2>&1 || true
+  sleep 1
+  adb shell input keyevent 23 >/dev/null 2>&1 || true
+  sleep 1
 }
 
 shot() {
@@ -390,34 +415,24 @@ test_main_screen() {
 
 # SAF opens on Download, which it will not grant ("Can't use this folder"), and
 # leaves USE THIS FOLDER disabled until the folder itself is entered. The row is not
-# clickable in the dump - DocumentsUI handles taps in the RecyclerView - and the first
-# tap only focuses the list, so the row is tapped twice.
+# clickable in the dump - DocumentsUI handles taps in the RecyclerView - so the row's
+# bounds are tapped, twice, because the first tap only focuses the list.
+#
+# The folder is deliberately not pre-created here any more. Run 53280476345 did that
+# with `mkdir`, the picker then listed a folder the harness could not open, and
+# "create new folder" answered "1DMP (1)" - a grant the app rejects. When the row is
+# missing the caller creates the folder from inside the picker instead, which also
+# enters it.
 saf_tap_row() {
   local point
   point=$(printf '%s' "$DUMP" | python3 "$CONFIRM" --row "$SAF_FOLDER" 2>/dev/null || true)
-  if [ -z "$point" ]; then
-    # Not listed yet: DocumentsUI only shows a folder it has indexed. Create it only
-    # when it is really missing - a leftover folder that the picker then lists makes
-    # "create new folder" answer with "<folder> (1)", and the app rejects that grant
-    # (run 53280476345 granted Download/1DMP (1) and asked for Download/1DMP).
-    if ! saf_folder_on_device; then
-      adb shell mkdir -p "/sdcard/Download/$SAF_FOLDER" >/dev/null 2>&1 || true
-      adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
-        -d "file:///sdcard/Download/$SAF_FOLDER" >/dev/null 2>&1 || true
-    fi
-    sleep 3
-    dump_ui "saf-row-missing"
-    point=$(printf '%s' "$DUMP" | python3 "$CONFIRM" --row "$SAF_FOLDER" 2>/dev/null || true)
-  fi
   [ -n "$point" ] || return 1
-  tap_at "$point"
-  sleep 1
-  tap_at "$point"
+  case "$SAF_ROW_TECHNIQUE" in
+    hold) press_at "$point" ;;
+    dpad) press_dpad ;;
+    *) tap_at "$point"; sleep 1; tap_at "$point" ;;
+  esac
   sleep 3
-}
-
-saf_folder_on_device() {
-  adb shell "[ -d /sdcard/Download/$SAF_FOLDER ] && echo present" 2>/dev/null | grep -q present
 }
 
 # The folder the picker is showing, as DocumentsUI labels it.
@@ -535,7 +550,7 @@ saf_press_use_folder() {
 
 saf_pick_folder() {
   local attempt=1 state folder
-  while [ "$attempt" -le 5 ]; do
+  while [ "$attempt" -le 6 ]; do
     dump_ui "saf-$attempt"
     state=$(saf_state)
     folder=$(saf_current_folder)
@@ -551,10 +566,19 @@ saf_pick_folder() {
         saf_press_use_folder && return 0
       fi
     else
+      # Escalate how the folder is entered before creating it: a tap, then a held
+      # press, then the D-pad, then a create from inside the picker (which is the only
+      # way in when the folder is not listed at all).
       case "$attempt" in
-        3) saf_create_folder || true ;;
-        *) saf_tap_row || true ;;
+        2) SAF_ROW_TECHNIQUE=hold ;;
+        3) SAF_ROW_TECHNIQUE=dpad ;;
+        *) SAF_ROW_TECHNIQUE=tap ;;
       esac
+      if [ "$attempt" = 4 ]; then
+        saf_create_folder || saf_tap_row || true
+      else
+        saf_tap_row || saf_create_folder || true
+      fi
     fi
     attempt=$((attempt + 1))
   done

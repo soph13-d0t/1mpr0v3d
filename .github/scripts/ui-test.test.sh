@@ -88,10 +88,24 @@ sed 's/access files in 1DMP?/access files in 1DMP (1)?/' "$TMP/allow.xml" >"$TMP
 # two fixtures differ only in the name - one is a grant, the other is the bug.
 sed 's/1DMP (1)/1DMP/g' "$TMP/saf-inside.xml" >"$TMP/saf-inside-1dmp.xml"
 
+# SAF at Download with the folder listed but USE THIS FOLDER still refused: the state
+# run 53283589347 was in when eight `input tap`s on the card changed nothing.
+cat >"$TMP/saf-root-row.xml" <<'XML'
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node text="Can't use this folder" resource-id="com.google.android.documentsui:id/dir_header" class="android.widget.TextView" package="com.google.android.documentsui" content-desc="" clickable="false" enabled="true" bounds="[66,660][1014,700]" /><node text="1DMP" resource-id="android:id/title" class="android.widget.TextView" package="com.google.android.documentsui" content-desc="" clickable="false" enabled="true" bounds="[197,992][304,1045]" /><node text="CREATE NEW FOLDER" resource-id="com.google.android.documentsui:id/create_folder" class="android.widget.TextView" package="com.google.android.documentsui" content-desc="" clickable="true" enabled="true" bounds="[200,780][900,840]" /><node text="USE THIS FOLDER" resource-id="android:id/button1" class="android.widget.Button" package="com.google.android.documentsui" content-desc="" clickable="false" enabled="false" bounds="[0,2092][1080,2191]" /></hierarchy>
+XML
+
+# The same screen with no folder listed at all: the harness must let the picker create
+# it rather than `mkdir` one it cannot open.
+sed 's/<node text="1DMP" [^>]*\/>//' "$TMP/saf-root-row.xml" >"$TMP/saf-root-empty.xml"
+
+cat >"$TMP/folder-dialog.xml" <<'XML'
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node text="New folder" resource-id="android:id/alertTitle" class="android.widget.TextView" package="com.google.android.documentsui" content-desc="" clickable="false" enabled="true" bounds="[66,700][1014,800]" /><node text="1DMP" resource-id="android:id/edit" class="android.widget.EditText" package="com.google.android.documentsui" content-desc="" clickable="true" enabled="true" bounds="[66,820][1014,940]" /><node text="CANCEL" resource-id="android:id/button2" class="android.widget.Button" package="com.google.android.documentsui" content-desc="" clickable="true" enabled="true" bounds="[600,1500][750,1600]" /><node text="OK" resource-id="android:id/button1" class="android.widget.Button" package="com.google.android.documentsui" content-desc="" clickable="true" enabled="true" bounds="[750,1500][1000,1600]" /></hierarchy>
+XML
+
 # A malformed fixture parses to nothing, and ui-confirm then answers "no control"
 # for every query - which reads exactly like a screen that offers none.
 for fixture in grant main settings picker allow allow-other download-root saf-inside \
-               saf-inside-1dmp regrant; do
+               saf-inside-1dmp regrant saf-root-row saf-root-empty folder-dialog; do
   if python3 -c "import sys, xml.etree.ElementTree as E; E.parse(sys.argv[1])" "$TMP/$fixture.xml" 2>/dev/null; then
     ok "fixture parses: $fixture.xml"
   else
@@ -114,7 +128,9 @@ dump_ui() {
 }
 shot() { :; }
 sleep() { :; }
-tap_at() { echo "$*" >>"$TMP/taps"; }
+tap_at() { echo "tap $*" >>"$TMP/taps"; }
+press_at() { echo "hold $*" >>"$TMP/taps"; }
+press_dpad() { echo "key 20" >>"$TMP/taps"; }
 foreground() { echo "Window{1 u0 $PKG/idm.internet.download.manager.MainActivity}"; }
 start_activity() { echo "Status: ok"; }
 adb() {
@@ -283,6 +299,34 @@ check_rc "saf_create_folder declines when the folder is already listed" 1 $?
 DUMP=$(cat "$TMP/main.xml")
 saf_create_folder
 check_rc "saf_create_folder declines when the screen offers no create control" 1 $?
+
+# Run 53283589347: the folder is listed, `input tap` on its card does nothing, and the
+# harness repeated the same tap until it ran out of attempts. The entry has to escalate
+# - tap, held press, D-pad - before it gives up.
+: >"$TMP/taps"
+DUMP_QUEUE=()
+for _ in 1 2 3 4 5 6 7; do DUMP_QUEUE+=("$TMP/saf-root-row.xml"); done
+DUMP_QUEUE+=("$TMP/main.xml")
+DETAIL=""
+test_storage_grant
+check_rc "storage_grant gives up on a row that never opens" 1 $?
+check_has "storage_grant taps the row first" "$(cat "$TMP/taps")" "tap 250 1018"
+check_has "storage_grant escalates to a held press" "$(cat "$TMP/taps")" "hold 250 1018"
+check_has "storage_grant escalates to the D-pad" "$(cat "$TMP/taps")" "key 20"
+
+# With no folder listed, the picker creates it - that both makes and enters the folder,
+# which a `mkdir` cannot do.
+: >"$TMP/taps"
+SAF_GRANTED=0
+DUMP_QUEUE=("$TMP/saf-root-empty.xml" "$TMP/saf-root-empty.xml" "$TMP/folder-dialog.xml" \
+            "$TMP/saf-inside-1dmp.xml" "$TMP/saf-inside-1dmp.xml" "$TMP/allow.xml" "$TMP/main.xml")
+DETAIL=""
+test_storage_grant
+check_rc "storage_grant creates a missing folder through the picker" 0 $?
+check_has "storage_grant reports the grant" "$DETAIL" "granted Download/1DMP"
+check_has "storage_grant tapped CREATE NEW FOLDER" "$(cat "$TMP/taps")" "550 810"
+check_has "storage_grant tapped OK on the name dialog" "$(cat "$TMP/taps")" "875 1550"
+
 
 # --------------------------------------------------------------------------- run_screen_test
 
