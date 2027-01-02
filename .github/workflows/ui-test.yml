@@ -3,8 +3,14 @@ name: ui-test
 # UI feature tests on a booted emulator: launch, first-run prompts, the storage
 # grant, a deep link, back navigation, settings, the downloader and a crash
 # check.
+#
+# Runs on every push to main as well as on demand: a push run uses the defaults
+# below (package read from dmr.apk, API 30, folder 1DMP), which is what the
+# committed APK is expected to need.
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       package:
