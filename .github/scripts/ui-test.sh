@@ -46,6 +46,8 @@ DETAIL=""
 SKIP_REASON=""
 BLOCKED=0
 SAF_GRANTED=0
+SAF_GRANTED_FOLDER=""
+SAF_WRONG_FOLDER=""
 FINALIZED=0
 TEST_STARTED=0
 RESULT_NAMES=()
@@ -394,10 +396,15 @@ saf_tap_row() {
   local point
   point=$(printf '%s' "$DUMP" | python3 "$CONFIRM" --row "$SAF_FOLDER" 2>/dev/null || true)
   if [ -z "$point" ]; then
-    # Not listed yet: DocumentsUI only shows a folder it has indexed.
-    adb shell mkdir -p "/sdcard/Download/$SAF_FOLDER" >/dev/null 2>&1 || true
-    adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
-      -d "file:///sdcard/Download/$SAF_FOLDER" >/dev/null 2>&1 || true
+    # Not listed yet: DocumentsUI only shows a folder it has indexed. Create it only
+    # when it is really missing - a leftover folder that the picker then lists makes
+    # "create new folder" answer with "<folder> (1)", and the app rejects that grant
+    # (run 53280476345 granted Download/1DMP (1) and asked for Download/1DMP).
+    if ! saf_folder_on_device; then
+      adb shell mkdir -p "/sdcard/Download/$SAF_FOLDER" >/dev/null 2>&1 || true
+      adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
+        -d "file:///sdcard/Download/$SAF_FOLDER" >/dev/null 2>&1 || true
+    fi
     sleep 3
     dump_ui "saf-row-missing"
     point=$(printf '%s' "$DUMP" | python3 "$CONFIRM" --row "$SAF_FOLDER" 2>/dev/null || true)
@@ -409,10 +416,54 @@ saf_tap_row() {
   sleep 3
 }
 
+saf_folder_on_device() {
+  adb shell "[ -d /sdcard/Download/$SAF_FOLDER ] && echo present" 2>/dev/null | grep -q present
+}
+
+# The folder the picker is showing, as DocumentsUI labels it.
+saf_current_folder() {
+  printf '%s' "$DUMP" | python3 "$CONFIRM" --folder 2>/dev/null || true
+}
+
+# The folder the SAF allow dialog is about to grant.
+saf_allow_folder() {
+  printf '%s' "$DUMP" | python3 "$CONFIRM" --access-folder 2>/dev/null || true
+}
+
+# The app's own objection, "granted X but Y is required": the grant missed.
+saf_regrant_prompt_up() {
+  printf '%s' "$DUMP" | grep -qiF "Do you want to grant access again"
+}
+
+saf_regrant_mismatch() {
+  printf '%s' "$DUMP" | python3 "$CONFIRM" --access-mismatch 2>/dev/null || true
+}
+
+# A duplicate the picker created next to the real folder is ours to clean up, so the
+# next attempt starts from the state the app expects instead of "1DMP (1)" forever.
+saf_drop_duplicate() {
+  local name="$1"
+  case "$name" in
+    "$SAF_FOLDER ("*")") adb shell rm -rf "/sdcard/Download/$name" >/dev/null 2>&1 || true ;;
+  esac
+}
+
+# Leave a folder the app did not ask for, so the row for the real one is reachable.
+saf_leave_folder() {
+  adb shell input keyevent 4 >/dev/null 2>&1 || true
+  sleep 2
+  dump_ui "saf-back"
+}
+
 # Creating the folder from inside the picker also enters it, which reaches an enabled
-# USE THIS FOLDER without touching a list row at all.
+# USE THIS FOLDER without touching a list row at all. It is only a fallback: when the
+# row is already listed, creating the same name again produces "<name> (1)".
 saf_create_folder() {
   local point
+  if [ -n "$(printf '%s' "$DUMP" | python3 "$CONFIRM" --row "$SAF_FOLDER" 2>/dev/null || true)" ]; then
+    echo "  skip: $SAF_FOLDER is already listed, tapping the row instead of creating it"
+    return 1
+  fi
   point=$(find_control "+create new folder")
   [ -n "$point" ] || return 1
   tap_at "$point"
@@ -424,6 +475,13 @@ saf_create_folder() {
   [ -n "$point" ] || return 1
   tap_at "$point"
   sleep 4
+  dump_ui "saf-created"
+  local created
+  created=$(saf_current_folder)
+  if [ -n "$created" ] && [ "$created" != "$SAF_FOLDER" ]; then
+    echo "  warning: the picker created $created, not $SAF_FOLDER"
+    saf_drop_duplicate "$created"
+  fi
 }
 
 saf_state() {
@@ -435,6 +493,10 @@ saf_state() {
 # on the API 30 image the button covers y 2092..2191 of a 2340px display (measured on
 # the run 53165682013 screenshot), i.e. 91.5% down. Each offset is confirmed by the
 # allow dialog it has to raise.
+#
+# The allow dialog names the folder it is about to grant, and that name - not the fact
+# that a tap happened - is what the caller checks: run 53280476345 granted
+# Download/1DMP (1) and reported it as Download/1DMP.
 saf_press_use_folder() {
   local point size height offset
   point=$(find_control "+use this folder")
@@ -444,6 +506,7 @@ saf_press_use_folder() {
     dump_ui "saf-allow"
     point=$(find_control "=allow")
     if [ -n "$point" ]; then
+      SAF_GRANTED_FOLDER=$(saf_allow_folder)
       tap_at "$point"
       sleep 4
       SAF_GRANTED=1
@@ -460,6 +523,7 @@ saf_press_use_folder() {
     dump_ui "saf-use-$offset"
     point=$(find_control "=allow")
     if [ -n "$point" ]; then
+      SAF_GRANTED_FOLDER=$(saf_allow_folder)
       tap_at "$point"
       sleep 4
       SAF_GRANTED=1
@@ -470,12 +534,22 @@ saf_press_use_folder() {
 }
 
 saf_pick_folder() {
-  local attempt=1 state
+  local attempt=1 state folder
   while [ "$attempt" -le 5 ]; do
     dump_ui "saf-$attempt"
     state=$(saf_state)
+    folder=$(saf_current_folder)
     if [ "$state" = "live" ]; then
-      saf_press_use_folder && return 0
+      # Never grant a duplicate the picker created for itself: "1DMP (1)" is what
+      # "create new folder" answers when 1DMP is already there, and the app replies
+      # to that grant with err_access_to_x_was_granted_need_y_access (run 53280476345).
+      if saf_is_duplicate "$folder"; then
+        SAF_WRONG_FOLDER="$folder"
+        echo "  skip: the picker is inside $folder, not $SAF_FOLDER"
+        saf_leave_folder
+      else
+        saf_press_use_folder && return 0
+      fi
     else
       case "$attempt" in
         3) saf_create_folder || true ;;
@@ -487,8 +561,26 @@ saf_pick_folder() {
   return 0
 }
 
+# DocumentsUI makes "<name> (1)" when "<name>" is taken; that folder is never the
+# one the app asks for.
+saf_is_duplicate() {
+  case "$1" in
+    "$SAF_FOLDER ("*")") return 0 ;;
+  esac
+  return 1
+}
+
 test_storage_grant() {
+  SAF_GRANTED=0
+  SAF_GRANTED_FOLDER=""
   dump_ui storage-before
+  # The app answers a grant for any other folder with its own "granted X but Y is
+  # required" dialog, so an objection on screen means storage is not granted however
+  # the picker got here.
+  if saf_regrant_prompt_up; then
+    DETAIL="the app rejected the grant and asked again ($(saf_regrant_mismatch))"
+    return 1
+  fi
   # The app asks in its own dialog first and only opens SAF once YES is tapped, so
   # the request starts here - a missing picker on its own means the question was
   # never answered, not that storage was already granted.
@@ -507,11 +599,16 @@ test_storage_grant() {
       DETAIL="the grant dialog survived the YES tap"
       return 1
     fi
+    if saf_regrant_prompt_up; then
+      DETAIL="the app rejected the grant and asked again ($(saf_regrant_mismatch))"
+      return 1
+    fi
   fi
   if ! folder_picker_up; then
     DETAIL="no grant dialog and no folder picker: storage already granted"
     return 0
   fi
+  SAF_WRONG_FOLDER=""
   saf_pick_folder
   dump_ui storage-after
   shot storage-after
@@ -519,11 +616,23 @@ test_storage_grant() {
     DETAIL="the folder picker is still open"
     return 1
   fi
-  if [ "$SAF_GRANTED" -eq 1 ]; then
-    DETAIL="granted Download/$SAF_FOLDER"
-  else
-    DETAIL="picker answered without an allow tap"
+  if saf_regrant_prompt_up; then
+    DETAIL="the app rejected the grant and asked again ($(saf_regrant_mismatch))"
+    return 1
   fi
+  if [ "$SAF_GRANTED" -ne 1 ]; then
+    DETAIL="the picker closed without an allow tap"
+    return 1
+  fi
+  if [ -n "$SAF_GRANTED_FOLDER" ] && [ "$SAF_GRANTED_FOLDER" != "$SAF_FOLDER" ]; then
+    DETAIL="granted Download/$SAF_GRANTED_FOLDER, the app asked for Download/$SAF_FOLDER"
+    return 1
+  fi
+  if [ -n "$SAF_WRONG_FOLDER" ]; then
+    DETAIL="granted Download/${SAF_GRANTED_FOLDER:-$SAF_FOLDER} after the picker opened on $SAF_WRONG_FOLDER"
+    return 1
+  fi
+  DETAIL="granted Download/${SAF_GRANTED_FOLDER:-$SAF_FOLDER}"
 }
 
 test_deeplink() {

@@ -10,6 +10,11 @@ Words replace the default list and their order is the preference: the first word
 that matches wins. A word written as "=phrase" has to match the whole label, which
 is how a caller asks for "use this folder" without also catching "New folder".
 Prints nothing when no control matches, which the caller reports as a warning.
+
+Dump queries, used to check that a grant landed on the folder the app asked for:
+--state PHRASE (live/disabled/absent), --row LABEL (centre of a list row),
+--folder (the folder the picker shows), --access-folder (the folder the SAF allow
+dialog grants), --access-mismatch (the app's "granted X but Y is required" answer).
 """
 import re
 import sys
@@ -18,6 +23,11 @@ import xml.etree.ElementTree as ET
 WORDS = ("start", "download", "ok", "yes", "continue", "save", "begin")
 BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 STRAY_AMP = re.compile(r"&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)")
+ALLOW_FOLDER = re.compile(r"access files in (.+?)\?", re.IGNORECASE)
+ACCESS_MISMATCH = re.compile(
+    r"Access to (.+?) directory was granted but access to (.+?) directory is required",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def load(xml):
@@ -152,6 +162,68 @@ def state_of(xml, phrase):
     return state
 
 
+def folder_of(xml):
+    """Print the folder the picker is currently showing.
+
+    The header ("FILES IN <NAME>") is what the picker calls the open directory; the
+    last breadcrumb chip is the fallback for the layouts without one. DocumentsUI
+    answers "create new folder" on a name that is taken with "<NAME> (1)", so the
+    caller compares this against the folder the app asked for before granting.
+    """
+    root = load(xml)
+    if root is None:
+        return
+    header = ""
+    crumb = ""
+    for node in root.iter():
+        rid = node.get("resource-id") or ""
+        text = (node.get("text") or "").strip()
+        if not text:
+            continue
+        if rid.endswith("header_title") or text.upper().startswith("FILES IN "):
+            header = text
+        elif rid.endswith("breadcrumb_text"):
+            crumb = text
+    if header:
+        print(re.sub(r"(?i)^files in ", "", header).strip())
+    elif crumb:
+        print(crumb)
+
+
+def allow_folder_of(xml):
+    """Print the folder the SAF allow dialog is granting: "Allow X to access files in Y?"."""
+    root = load(xml)
+    if root is None:
+        return
+    for node in root.iter():
+        for label in (node.get("text"), node.get("content-desc")):
+            if not label:
+                continue
+            found = ALLOW_FOLDER.search(label.strip())
+            if found:
+                print(found.group(1).strip())
+                return
+
+
+def access_mismatch_of(xml):
+    """Print the app's own objection as "granted=<X> required=<Y>".
+
+    err_access_to_x_was_granted_need_y_access: the app accepted a grant, found it is
+    not the folder it needs, and asks again - which means the grant missed.
+    """
+    root = load(xml)
+    if root is None:
+        return
+    for node in root.iter():
+        for label in (node.get("text"), node.get("content-desc")):
+            if not label:
+                continue
+            found = ACCESS_MISMATCH.search(label)
+            if found:
+                print("granted=%s required=%s" % (found.group(1).strip(), found.group(2).strip()))
+                return
+
+
 def area(box):
     return (box[2] - box[0]) * (box[3] - box[1])
 
@@ -214,5 +286,11 @@ if __name__ == "__main__":
         print(state_of(sys.stdin.read(), args[1].strip().lower()))
     elif len(args) == 2 and args[0] == "--row":
         row_of(sys.stdin.read(), args[1])
+    elif args == ["--folder"]:
+        folder_of(sys.stdin.read())
+    elif args == ["--access-folder"]:
+        allow_folder_of(sys.stdin.read())
+    elif args == ["--access-mismatch"]:
+        access_mismatch_of(sys.stdin.read())
     else:
         main(sys.stdin.read(), from_argv(args))
